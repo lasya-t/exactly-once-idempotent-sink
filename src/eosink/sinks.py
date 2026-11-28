@@ -13,7 +13,7 @@ def pg() -> psycopg.Connection:
 
 
 def reset(con) -> None:
-    con.execute("drop table if exists usage_events, usage_by_subscriber")
+    con.execute("drop table if exists usage_events, usage_by_subscriber, processed")
     con.execute("create table usage_events (event_id text, subscriber int, mb int, stream_id text)")
     con.execute("create table usage_by_subscriber (subscriber int primary key, mb bigint not null)")
     con.commit()
@@ -52,6 +52,27 @@ class UpsertByEventId(NaiveAppend):
             cur.executemany("""insert into usage_by_subscriber values (%s, %s)
                                on conflict (subscriber) do update set mb = usage_by_subscriber.mb + excluded.mb""",
                             new)
+        con.commit()
+
+
+class OffsetTable(NaiveAppend):
+    """Record each stream message id in the same transaction as the write, and skip ids already recorded.
+    This stops redeliveries, but a producer that sent the same event twice created two different stream ids."""
+    name = "stream ids recorded in the same transaction"
+
+    def write(self, con, msgs):
+        with con.cursor() as cur:
+            cur.execute("create table if not exists processed (stream_id text primary key)")
+            fresh = []
+            for sid, m in msgs:
+                cur.execute("insert into processed values (%s) on conflict do nothing returning stream_id", (sid,))
+                if cur.fetchone():
+                    fresh.append((sid, m))
+            cur.executemany("insert into usage_events values (%s, %s, %s, %s)",
+                            [(m["event_id"], int(m["subscriber"]), int(m["mb"]), sid) for sid, m in fresh])
+            cur.executemany("""insert into usage_by_subscriber values (%s, %s)
+                               on conflict (subscriber) do update set mb = usage_by_subscriber.mb + excluded.mb""",
+                            [(int(m["subscriber"]), int(m["mb"])) for _, m in fresh])
         con.commit()
 
 
