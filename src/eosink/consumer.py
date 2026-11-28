@@ -22,6 +22,13 @@ def run(r, con, sink, name: str, batch: int = 50, crash_rate: float = 0.0, crash
         batches += 1
         delivered += len(msgs)
         try:
+            if crash_point == "ack_first":
+                # acknowledge on receipt, then write: a crash in between loses the batch for good
+                r.xack(STREAM, GROUP, *[sid for sid, _ in msgs])
+                if rng.random() < crash_rate:
+                    raise Crash
+                sink.write(con, msgs)
+                continue
             if crash_point == "mid_batch" and rng.random() < crash_rate:
                 half = msgs[: len(msgs) // 2]
                 sink.write(con, half)  # half the batch committed, then the process dies
